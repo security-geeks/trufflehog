@@ -62,16 +62,22 @@ func (s *Source) JobID() sources.JobID {
 }
 
 // Init initializes the source.
-func (s *Source) Init(_ context.Context, name string, jobId sources.JobID, sourceId sources.SourceID, verify bool, connection *anypb.Any, concurrency int) error {
+func (s *Source) Init(ctx context.Context, name string, jobId sources.JobID, sourceId sources.SourceID, verify bool, connection *anypb.Any, concurrency int) error {
 	s.name = name
 	s.sourceId = sourceId
 	s.jobId = jobId
 	s.verify = verify
 	s.concurrency = concurrency
 
+	jobIDStr := fmt.Sprint(s.jobId)
+
 	// Reset metrics for this source at initialization time.
-	dockerImagesScanned.WithLabelValues(s.name).Set(0)
-	dockerLayersScanned.WithLabelValues(s.name).Set(0)
+	dockerImagesScanned.WithLabelValues(s.name, jobIDStr).Set(0)
+	dockerLayersScanned.WithLabelValues(s.name, jobIDStr).Set(0)
+	dockerLayersEnumerated.WithLabelValues(s.name, jobIDStr).Set(0)
+	dockerHistoryEntriesEnumerated.WithLabelValues(s.name, jobIDStr).Set(0)
+	dockerImagesEnumerated.WithLabelValues(s.name, jobIDStr).Set(0)
+	dockerHistoryEntriesScanned.WithLabelValues(s.name, jobIDStr).Set(0)
 
 	if err := anypb.UnmarshalTo(connection, &s.conn, proto.UnmarshalOptions{}); err != nil {
 		return fmt.Errorf("error unmarshalling connection: %w", err)
@@ -86,7 +92,31 @@ func (s *Source) Init(_ context.Context, name string, jobId sources.JobID, sourc
 		}
 	}
 
+	ctx.Logger().V(1).Info("Docker source initialized",
+		"auth_method", authMethod(&s.conn),
+		"image_count", len(s.conn.GetImages()),
+		"namespace", s.conn.GetNamespace(),
+		"exclude_paths", s.conn.GetExcludePaths(),
+		"concurrency", s.concurrency,
+	)
+
 	return nil
+}
+
+// authMethod names the configured credential type without its values.
+func authMethod(conn *sourcespb.Docker) string {
+	switch conn.GetCredential().(type) {
+	case *sourcespb.Docker_Unauthenticated:
+		return "unauthenticated"
+	case *sourcespb.Docker_BasicAuth:
+		return "basic_auth"
+	case *sourcespb.Docker_BearerToken:
+		return "bearer_token"
+	case *sourcespb.Docker_DockerKeychain:
+		return "docker_keychain"
+	default:
+		return "none"
+	}
 }
 
 // imageInfo holds information about a Docker image being processed
@@ -114,10 +144,24 @@ type layerInfo struct {
 
 // Chunks emits data over a channel that is decoded and scanned for secrets.
 func (s *Source) Chunks(ctx context.Context, chunksChan chan *sources.Chunk, _ ...sources.ChunkingTarget) error {
-	ctx = context.WithValues(ctx, "source_type", s.Type(), "source_name", s.name)
+	jobIDStr := fmt.Sprint(s.jobId)
 
 	workers := new(errgroup.Group)
 	workers.SetLimit(s.concurrency)
+
+	// if namespace is set and no images are specified, fetch all images in that namespace.
+	registryNamespace := s.conn.GetNamespace()
+	if registryNamespace != "" && len(s.conn.Images) == 0 {
+		start := time.Now()
+		namespaceImages, err := GetNamespaceImages(ctx, registryNamespace, s.conn.GetRegistryToken())
+		if err != nil {
+			return fmt.Errorf("failed to list namespace: %s images: %w", registryNamespace, err)
+		}
+
+		dockerListImagesAPIDuration.WithLabelValues(s.name).Observe(time.Since(start).Seconds())
+
+		s.conn.Images = append(s.conn.Images, namespaceImages...)
+	}
 
 	for _, image := range s.conn.GetImages() {
 		if common.IsDone(ctx) {
@@ -127,56 +171,61 @@ func (s *Source) Chunks(ctx context.Context, chunksChan chan *sources.Chunk, _ .
 		imgInfo, err := s.processImage(ctx, image)
 		if err != nil {
 			ctx.Logger().Error(err, "error processing image", "image", image)
-			return nil
+			continue
 		}
 
-		ctx = context.WithValues(ctx, "image", imgInfo.base, "tag", imgInfo.tag)
-
-		ctx.Logger().V(2).Info("scanning image history")
+		imageStart := time.Now()
+		imageCtx := context.WithValues(ctx, "image", imgInfo.base, "tag", imgInfo.tag)
 
 		layers, err := imgInfo.image.Layers()
 		if err != nil {
-			ctx.Logger().Error(err, "error getting image layers")
-			return nil
+			imageCtx.Logger().Error(err, "error getting image layers")
+			continue
 		}
+		dockerLayersEnumerated.WithLabelValues(s.name, jobIDStr).Add(float64(len(layers)))
 
 		// Get history entries and associate them with layers
-		historyEntries, err := getHistoryEntries(ctx, imgInfo, layers)
+		historyEntries, err := getHistoryEntries(imageCtx, imgInfo, layers)
 		if err != nil {
-			ctx.Logger().Error(err, "error getting image history entries")
-			return nil
+			imageCtx.Logger().Error(err, "error getting image history entries")
+			continue
 		}
+		dockerHistoryEntriesEnumerated.WithLabelValues(s.name, jobIDStr).Add(float64(len(historyEntries)))
+
+		imageCtx.Logger().V(2).Info("Scanning image", "layers", len(layers), "history_entries", len(historyEntries))
 
 		// Scan each history entry for secrets in build commands
 		for _, historyEntry := range historyEntries {
-			if err := s.processHistoryEntry(ctx, historyEntry, chunksChan); err != nil {
-				ctx.Logger().Error(err, "error processing history entry")
-				return nil
+			if err := s.processHistoryEntry(imageCtx, historyEntry, chunksChan); err != nil {
+				imageCtx.Logger().Error(err, "error processing history entry")
+				continue
 			}
-			dockerHistoryEntriesScanned.WithLabelValues(s.name).Inc()
+			dockerHistoryEntriesScanned.WithLabelValues(s.name, jobIDStr).Inc()
 		}
-
-		ctx.Logger().V(2).Info("scanning image layers")
 
 		// Process each layer concurrently
 		for _, layer := range layers {
 			workers.Go(func() error {
-				if err := s.processLayer(ctx, layer, imgInfo, chunksChan); err != nil {
-					ctx.Logger().Error(err, "error processing layer")
+				if err := s.processLayer(imageCtx, layer, imgInfo, chunksChan); err != nil {
+					// a cancelled scan fails every layer left, which is not a layer error
+					if imageCtx.Err() == nil {
+						imageCtx.Logger().Error(err, "error processing layer")
+					}
 					return nil
 				}
-				dockerLayersScanned.WithLabelValues(s.name).Inc()
+				dockerLayersScanned.WithLabelValues(s.name, jobIDStr).Inc()
 
 				return nil
 			})
 		}
 
 		if err := workers.Wait(); err != nil {
-			ctx.Logger().Error(err, "error processing layers")
-			return nil
+			imageCtx.Logger().Error(err, "error processing layers")
+			continue
 		}
 
-		dockerImagesScanned.WithLabelValues(s.name).Inc()
+		dockerImagesScanned.WithLabelValues(s.name, jobIDStr).Inc()
+		imageCtx.Logger().V(2).Info("Finished scanning image", "duration", time.Since(imageStart))
 	}
 
 	return nil
@@ -191,7 +240,7 @@ func (s *Source) processImage(ctx context.Context, image string) (imageInfo, err
 		err       error
 	)
 
-	remoteOpts, err := s.remoteOpts()
+	remoteOpts, err := s.remoteOpts(ctx)
 	if err != nil {
 		return imgInfo, err
 	}
@@ -201,6 +250,7 @@ func (s *Source) processImage(ctx context.Context, image string) (imageInfo, err
 
 	// Handle tarball file images
 	if image, ok := strings.CutPrefix(image, filePrefix); ok {
+		ctx.Logger().V(5).Info("Loading image", "image", image, "image_source", "tarball")
 		imgInfo.base = image
 		imgInfo.image, err = tarball.ImageFromPath(image, nil)
 		if err != nil {
@@ -208,16 +258,18 @@ func (s *Source) processImage(ctx context.Context, image string) (imageInfo, err
 		}
 		// Handle local Docker daemon images
 	} else if image, ok := strings.CutPrefix(image, dockerPrefix); ok {
+		ctx.Logger().V(5).Info("Loading image", "image", image, "image_source", "daemon")
 		imgInfo, imageName, err = s.extractImageNameTagDigest(image)
 		if err != nil {
 			return imgInfo, err
 		}
-		imgInfo.image, err = daemon.Image(imageName)
+		imgInfo.image, err = daemon.Image(imageName, daemon.WithContext(ctx))
 		if err != nil {
 			return imgInfo, err
 		}
 		// Handle remote registry images (default)
 	} else {
+		ctx.Logger().V(5).Info("Loading image", "image", image, "image_source", "remote")
 		imgInfo, imageName, err = s.extractImageNameTagDigest(image)
 		if err != nil {
 			return imgInfo, err
@@ -227,8 +279,6 @@ func (s *Source) processImage(ctx context.Context, image string) (imageInfo, err
 			return imgInfo, err
 		}
 	}
-
-	ctx.Logger().WithValues("image", imgInfo.base, "tag", imgInfo.tag).V(2).Info("scanning image")
 
 	return imgInfo, nil
 }
@@ -261,6 +311,7 @@ func (*Source) extractImageNameTagDigest(image string) (imageInfo, name.Referenc
 // getHistoryEntries collates an image's configuration history together with the
 // corresponding layer digests for any non-empty layers.
 func getHistoryEntries(ctx context.Context, imgInfo imageInfo, layers []v1.Layer) ([]historyEntryInfo, error) {
+	ctx.Logger().V(5).Info("Getting history entries")
 	config, err := imgInfo.image.ConfigFile()
 	if err != nil {
 		return nil, err
@@ -291,7 +342,7 @@ func getHistoryEntries(ctx context.Context, imgInfo imageInfo, layers []v1.Layer
 						"layerIndex", layerIndex, "historyIndex", historyIndex)
 				}
 			} else {
-				ctx.Logger().V(2).Info("cannot associate layer with history entry: no correlated layer exists at this index",
+				ctx.Logger().V(4).Info("cannot associate layer with history entry: no correlated layer exists at this index",
 					"layerIndex", layerIndex, "historyIndex", historyIndex)
 			}
 
@@ -325,11 +376,11 @@ func (s *Source) processHistoryEntry(ctx context.Context, historyInfo historyEnt
 				},
 			},
 		},
-		Verify: s.verify,
-		Data:   []byte(historyInfo.entry.CreatedBy),
+		SourceVerify: s.verify,
+		Data:         []byte(historyInfo.entry.CreatedBy),
 	}
 
-	ctx.Logger().V(2).Info("scanning image history entry", "index", historyInfo.index, "layer", historyInfo.layerDigest)
+	ctx.Logger().V(3).Info("Scanning image history entry", "history_index", historyInfo.index, "layer", historyInfo.layerDigest)
 
 	return common.CancellableWrite(ctx, chunksChan, chunk)
 }
@@ -337,6 +388,7 @@ func (s *Source) processHistoryEntry(ctx context.Context, historyInfo historyEnt
 // processLayer processes an individual layer of an image.
 // It decompresses the layer and extracts all files for scanning.
 func (s *Source) processLayer(ctx context.Context, layer v1.Layer, imgInfo imageInfo, chunksChan chan *sources.Chunk) error {
+	start := time.Now()
 	layerInfo := layerInfo{
 		base: imgInfo.base,
 		tag:  imgInfo.tag,
@@ -348,13 +400,14 @@ func (s *Source) processLayer(ctx context.Context, layer v1.Layer, imgInfo image
 		return err
 	}
 
-	ctx.Logger().WithValues("layer", layerInfo.digest.String()).V(2).Info("scanning layer")
+	ctx = context.WithValues(ctx, "layer", layerInfo.digest.String())
+	ctx.Logger().V(3).Info("Scanning layer")
 
 	rc, err := layer.Compressed()
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
+	defer func() { _ = rc.Close() }()
 
 	// Configure parallel gzip decompression for better performance
 	const (
@@ -366,10 +419,11 @@ func (s *Source) processLayer(ctx context.Context, layer v1.Layer, imgInfo image
 	if err != nil {
 		return err
 	}
-	defer gzipReader.Close()
+	defer func() { _ = gzipReader.Close() }()
 
 	// Layers are tar archives, so we read them as tar files
 	tarReader := tar.NewReader(gzipReader)
+	var files, skipped int
 	for {
 		header, err := tarReader.Next()
 		if errors.Is(err, io.EOF) {
@@ -380,11 +434,17 @@ func (s *Source) processLayer(ctx context.Context, layer v1.Layer, imgInfo image
 		}
 
 		info := chunkProcessingInfo{size: header.Size, name: header.Name, reader: tarReader, layer: layerInfo}
-		if err := s.processChunk(ctx, info, chunksChan); err != nil {
+		scanned, err := s.processChunk(ctx, info, chunksChan)
+		if err != nil {
 			return err
+		}
+		files++
+		if !scanned {
+			skipped++
 		}
 	}
 
+	ctx.Logger().V(3).Info("Finished scanning layer", "files", files, "skipped", skipped, "duration", time.Since(start))
 	return nil
 }
 
@@ -397,20 +457,23 @@ type chunkProcessingInfo struct {
 }
 
 // processChunk processes an individual chunk of a layer.
-// It applies file size limits and exclusion patterns before scanning.
-func (s *Source) processChunk(ctx context.Context, info chunkProcessingInfo, chunksChan chan *sources.Chunk) error {
+// It applies file size limits and exclusion patterns before scanning, and
+// reports whether the file was scanned.
+func (s *Source) processChunk(ctx context.Context, info chunkProcessingInfo, chunksChan chan *sources.Chunk) (bool, error) {
 	// Skip files that are too large to avoid memory issues
 	const filesizeLimitBytes int64 = 50 * 1024 * 1024 // 50MB
 	if info.size > filesizeLimitBytes {
-		ctx.Logger().V(2).Info("skipping file: size exceeds max allowed", "file", info.name, "size", info.size, "limit", filesizeLimitBytes)
-		return nil
+		ctx.Logger().V(4).Info("Skipping file", "file", info.name, "reason", "too large", "size", info.size, "limit", filesizeLimitBytes)
+		return false, nil
 	}
 
 	// Check if the file matches any exclude patterns
 	filePath := "/" + info.name
 	if s.isExcluded(ctx, filePath) {
-		return nil
+		return false, nil
 	}
+
+	ctx.Logger().V(5).Info("Scanning file", "file", filePath, "size", info.size)
 
 	// Read the file in chunks to handle large files efficiently
 	chunkReader := sources.NewChunkReader(sources.WithFileSize(int(info.size)))
@@ -418,7 +481,7 @@ func (s *Source) processChunk(ctx context.Context, info chunkProcessingInfo, chu
 
 	for data := range chunkResChan {
 		if err := data.Error(); err != nil {
-			ctx.Logger().Error(err, "error reading chunk.")
+			ctx.Logger().Error(err, "error reading chunk", "file", filePath)
 			continue
 		}
 
@@ -436,16 +499,16 @@ func (s *Source) processChunk(ctx context.Context, info chunkProcessingInfo, chu
 					},
 				},
 			},
-			Verify: s.verify,
+			SourceVerify: s.verify,
 		}
 		chunk.Data = data.Bytes()
 
 		if err := common.CancellableWrite(ctx, chunksChan, chunk); err != nil {
-			return err
+			return true, err
 		}
 	}
 
-	return nil
+	return true, nil
 }
 
 // isExcluded checks if a given filePath should be excluded based on the configured glob patterns.
@@ -459,14 +522,14 @@ func (s *Source) isExcluded(ctx context.Context, filePath string) bool {
 	isIncluded := s.globFilter.ShouldInclude(filePath)
 
 	if !isIncluded {
-		ctx.Logger().V(2).Info("skipping file: matches an exclude pattern", "file", filePath, "configured_exclude_paths", s.conn.GetExcludePaths())
+		ctx.Logger().V(4).Info("Skipping file", "file", filePath, "reason", "matches exclude pattern")
 	}
 	return !isIncluded
 }
 
 // remoteOpts configures the options for fetching images from remote registries.
 // It sets up HTTP transport and authentication based on the connection configuration.
-func (s *Source) remoteOpts() ([]remote.Option, error) {
+func (s *Source) remoteOpts(ctx context.Context) ([]remote.Option, error) {
 	// Configure HTTP transport with reasonable timeouts and connection pooling
 	defaultTransport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -482,13 +545,19 @@ func (s *Source) remoteOpts() ([]remote.Option, error) {
 		MaxIdleConnsPerHost:   s.concurrency * 2,
 	}
 
-	var opts []remote.Option
-	opts = append(opts, remote.WithTransport(defaultTransport))
+	// The context lets a cancelled scan stop a slow pull, and lets the
+	// registry log lines carry the source fields.
+	opts := []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithTransport(&registryLogTransport{
+			T: common.NewInstrumentedTransport(common.NewCustomTransport(defaultTransport)),
+		}),
+	}
 
 	// Configure authentication based on credential type
 	switch s.conn.GetCredential().(type) {
 	case *sourcespb.Docker_Unauthenticated:
-		return nil, nil
+		// no auth option, but keep the transport and context
 	case *sourcespb.Docker_BasicAuth:
 		opts = append(opts, remote.WithAuth(&authn.Basic{
 			Username: s.conn.GetBasicAuth().GetUsername(),
@@ -506,6 +575,32 @@ func (s *Source) remoteOpts() ([]remote.Option, error) {
 	}
 
 	return opts, nil
+}
+
+func GetNamespaceImages(ctx context.Context, namespace, registryToken string) ([]string, error) {
+	start := time.Now()
+	registry := MakeRegistryFromNamespace(namespace)
+
+	// attach the registry authentication token, if one is available.
+	if registryToken != "" {
+		registry.WithRegistryToken(registryToken)
+	}
+
+	ctx.Logger().V(1).Info("Listing namespace images", "registry", registry.Name(), "namespace", namespace)
+
+	namespaceImages, err := registry.ListImages(ctx, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list namespace images: %w", err)
+	}
+
+	ctx.Logger().V(1).Info("Listed namespace images",
+		"registry", registry.Name(),
+		"namespace", namespace,
+		"count", len(namespaceImages),
+		"duration", time.Since(start),
+	)
+
+	return namespaceImages, nil
 }
 
 // baseAndTagFromImage extracts the base name and tag/digest from an image reference string.

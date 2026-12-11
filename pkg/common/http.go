@@ -113,11 +113,8 @@ type InstrumentedTransport struct {
 }
 
 func (t *InstrumentedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-
-	sanitizedURL := sanitizeURL(req.URL.String())
-
-	// increment counter for the URL
-	recordHTTPRequest(sanitizedURL)
+	// increment counter for the request
+	recordHTTPRequest()
 
 	// Record start time for latency measurement
 	start := time.Now()
@@ -128,13 +125,13 @@ func (t *InstrumentedTransport) RoundTrip(req *http.Request) (*http.Response, er
 	duration := time.Since(start)
 
 	if err != nil {
-		recordNetworkError(sanitizedURL)
+		recordNetworkError()
 		return nil, err
 	}
 
 	if resp != nil {
-		// record latency and increment counter for non-200 status code
-		recordHTTPResponse(sanitizedURL, resp.StatusCode, duration.Seconds())
+		// record latency, response size and increment counter for non-200 status code
+		recordHTTPResponse(resp.StatusCode, duration.Seconds(), resp.ContentLength)
 	}
 
 	return resp, err
@@ -198,7 +195,7 @@ func WithRetryWaitMax(wait time.Duration) ClientOption {
 func PinnedRetryableHttpClient() *http.Client {
 	httpClient := retryablehttp.NewClient()
 	httpClient.Logger = nil
-	httpClient.HTTPClient.Transport = NewCustomTransport(&http.Transport{
+	httpClient.HTTPClient.Transport = NewInstrumentedTransport(NewCustomTransport(&http.Transport{
 		TLSClientConfig: &tls.Config{
 			RootCAs: PinnedCertPool(),
 		},
@@ -212,7 +209,7 @@ func PinnedRetryableHttpClient() *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-	})
+	}))
 	return httpClient.StandardClient()
 }
 
@@ -220,7 +217,7 @@ func RetryableHTTPClient(opts ...ClientOption) *http.Client {
 	httpClient := retryablehttp.NewClient()
 	httpClient.RetryMax = 3
 	httpClient.Logger = nil
-	httpClient.HTTPClient.Transport = NewCustomTransport(nil)
+	httpClient.HTTPClient.Transport = NewInstrumentedTransport(NewCustomTransport(nil))
 
 	for _, opt := range opts {
 		opt(httpClient)
@@ -234,7 +231,7 @@ func RetryableHTTPClientTimeout(timeOutSeconds int64, opts ...ClientOption) *htt
 	httpClient.RetryMax = 3
 	httpClient.Logger = nil
 	httpClient.HTTPClient.Timeout = time.Duration(timeOutSeconds) * time.Second
-	httpClient.HTTPClient.Transport = NewCustomTransport(nil)
+	httpClient.HTTPClient.Transport = NewInstrumentedTransport(NewCustomTransport(nil))
 
 	for _, opt := range opts {
 		opt(httpClient)

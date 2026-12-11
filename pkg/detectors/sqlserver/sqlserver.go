@@ -13,12 +13,40 @@ import (
 	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/microsoft/go-mssqldb/msdsn"
 
-	"github.com/trufflesecurity/trufflehog/v3/pkg/pb/detectorspb"
+	"github.com/trufflesecurity/trufflehog/v3/pkg/pb/detector_typepb"
 
 	"github.com/trufflesecurity/trufflehog/v3/pkg/detectors"
 )
 
-type Scanner struct{}
+type Scanner struct {
+	ignorePatterns []*regexp.Regexp
+}
+
+func New(opts ...func(*Scanner)) *Scanner {
+	scanner := &Scanner{
+		ignorePatterns: []*regexp.Regexp{},
+	}
+	for _, opt := range opts {
+		opt(scanner)
+	}
+
+	return scanner
+}
+
+func WithIgnorePattern(ignoreStrings []string) func(*Scanner) {
+	return func(s *Scanner) {
+		var ignorePatterns []*regexp.Regexp
+		for _, ignoreString := range ignoreStrings {
+			ignorePattern, err := regexp.Compile(ignoreString)
+			if err != nil {
+				panic(fmt.Sprintf("%s is not a valid regex, error received: %v", ignoreString, err))
+			}
+			ignorePatterns = append(ignorePatterns, ignorePattern)
+		}
+
+		s.ignorePatterns = ignorePatterns
+	}
+}
 
 // Ensure the Scanner satisfies the interface at compile time.
 var _ detectors.Detector = (*Scanner)(nil)
@@ -38,6 +66,9 @@ func (s Scanner) Keywords() []string {
 func (s Scanner) FromData(ctx context.Context, verify bool, data []byte) (results []detectors.Result, err error) {
 	matches := pattern.FindAllStringSubmatch(string(data), -1)
 	for _, match := range matches {
+		if shouldIgnore(match[1], s.ignorePatterns) {
+			continue
+		}
 		paramsUnsafe, err := msdsn.Parse(match[1])
 		if err != nil {
 			continue
@@ -48,10 +79,16 @@ func (s Scanner) FromData(ctx context.Context, verify bool, data []byte) (result
 		}
 
 		s1 := detectors.Result{
-			DetectorType: detectorspb.DetectorType_SQLServer,
+			DetectorType: detector_typepb.DetectorType_SQLServer,
 			Raw:          []byte(paramsUnsafe.Password),
 			RawV2:        []byte(paramsUnsafe.URL().String()),
-			Redacted:     detectors.RedactURL(*paramsUnsafe.URL()),
+			SecretParts: map[string]string{
+				"host":     paramsUnsafe.Host,
+				"database": paramsUnsafe.Database,
+				"user":     paramsUnsafe.User,
+				"password": paramsUnsafe.Password,
+			},
+			Redacted: detectors.RedactURL(*paramsUnsafe.URL()),
 		}
 
 		if verify {
@@ -80,19 +117,43 @@ func (s Scanner) FromData(ctx context.Context, verify bool, data []byte) (result
 	return results, nil
 }
 
+func shouldIgnore(uri string, ignorePatterns []*regexp.Regexp) bool {
+	for _, ignore := range ignorePatterns {
+		if ignore.MatchString(uri) {
+			return true
+		}
+	}
+	return false
+}
+
+const defaultSQLServerPort = 1433
+
+// preDialAddress returns the host:port the driver will dial, or false when the
+// port is resolved through SQL Browser and can't be checked ahead of time.
+func preDialAddress(config msdsn.Config) (string, bool) {
+	port := config.Port
+	if port == 0 {
+		if config.Instance != "" {
+			return "", false
+		}
+		port = defaultSQLServerPort
+	}
+	return net.JoinHostPort(config.Host, strconv.Itoa(int(port))), true
+}
+
 var ping = func(ctx context.Context, config msdsn.Config) (bool, error) {
 	// TCP connectivity check to prevent indefinite hangs
-	address := net.JoinHostPort(config.Host, strconv.Itoa(int(config.Port)))
+	if address, ok := preDialAddress(config); ok {
+		dialer := &net.Dialer{
+			Timeout: 3 * time.Second,
+		}
 
-	dialer := &net.Dialer{
-		Timeout: 3 * time.Second,
+		tcpConn, err := dialer.DialContext(ctx, "tcp", address) // respects context timeout
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = tcpConn.Close() }()
 	}
-
-	tcpConn, err := dialer.DialContext(ctx, "tcp", address) // respects context timeout
-	if err != nil {
-		return false, err
-	}
-	defer tcpConn.Close()
 
 	cleanConfig := msdsn.Config{}
 	cleanConfig.Host = config.Host
@@ -127,8 +188,8 @@ var ping = func(ctx context.Context, config msdsn.Config) (bool, error) {
 	return true, nil
 }
 
-func (s Scanner) Type() detectorspb.DetectorType {
-	return detectorspb.DetectorType_SQLServer
+func (s Scanner) Type() detector_typepb.DetectorType {
+	return detector_typepb.DetectorType_SQLServer
 }
 
 func (s Scanner) Description() string {

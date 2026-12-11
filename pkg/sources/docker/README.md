@@ -32,6 +32,7 @@ Docker is a containerization platform that packages applications and their depen
 - **Authentication Support**: Multiple authentication methods for private registries
 - **File Exclusion**: Configure patterns to skip specific files or directories
 - **Size Limits**: Automatically skips files exceeding 50MB to optimize performance
+- **Scan All Images Under a Namespace**: Enables automatic discovery and scanning of all container images under a specified namespace (organization or user) in supported registries such as Docker Hub, Quay, and GHCR. Users no longer need to manually list or specify individual image names. The system retrieves all public images within the namespace, and if a valid registry token is provided includes private images as well. This allows for large-scale, automated scanning across all repositories within an organization.
 
 ## Configuration
 
@@ -39,7 +40,7 @@ Docker is a containerization platform that packages applications and their depen
 
 The Docker source supports several image reference formats:
 
-```go
+```text
 // Remote registry (default)
 "nginx:latest"
 "myregistry.com/myapp:v1.0.0"
@@ -51,27 +52,30 @@ The Docker source supports several image reference formats:
 // Tarball file
 "file:///path/to/image.tar"
 ```
+
 ### Authentication Methods
 
 #### 1. Unauthenticated (Public Images)
 
 For public images that don't require authentication:
 
-**YAML Configuration:**
-```yaml
-sources:
-  - type: docker
-    name: public-images
-    docker:
-      unauthenticated: {}
-      images:
-        - nginx:latest
-        - alpine:3.18
-```
-
 **CLI Usage:**
 ```bash
 trufflehog docker --image nginx:latest
+```
+
+**YAML Configuration:**
+```yaml
+sources:
+- connection:
+    '@type': type.googleapis.com/sources.Docker
+    unauthenticated: {}
+    images:
+    - nginx:latest
+    - alpine:3.18
+  name: public-images
+  type: SOURCE_TYPE_DOCKER
+  verify: true
 ```
 
 ---
@@ -80,23 +84,25 @@ trufflehog docker --image nginx:latest
 
 For private registries requiring username and password:
 
-**YAML Configuration:**
-```yaml
-sources:
-  - type: docker
-    name: private-registry
-    docker:
-      basic_auth:
-        username: myuser
-        password: mypassword
-      images:
-        - myregistry.com/private-image:latest
-        - myregistry.com/another-image:v1.0.0
-```
-
 **CLI Usage:**
 
 Trufflehog does not provide basic authentication using username and password through CLI at the moment.
+
+**YAML Configuration:**
+```yaml
+sources:
+- connection:
+    '@type': type.googleapis.com/sources.Docker
+    basic_auth:
+      username: myuser
+      password: mypassword
+    images:
+    - myregistry.com/private-image:latest
+    - myregistry.com/another-image:v1.0.0
+  name: private-registry
+  type: SOURCE_TYPE_DOCKER
+  verify: true
+```
 
 ---
 
@@ -104,21 +110,23 @@ Trufflehog does not provide basic authentication using username and password thr
 
 For registries using token-based authentication (e.g., Dockerhub registry):
 
-**YAML Configuration:**
-```yaml
-sources:
-  - type: docker
-    name: truffle-packages
-    docker:
-      bearer_token: "ghp_xxxxxxxxxxxxxxxxxxxx"
-      images:
-        - myorg/myapp:latest
-        - myorg/frontend:v2.1.0
-```
-
 **CLI Usage:**
 ```bash
 trufflehog docker --image myorg/myapp:latest --bearer-token eyJ_xxxxxxxxxxxxxxxxxxxx
+```
+
+**YAML Configuration:**
+```yaml
+sources:
+- connection:
+    '@type': type.googleapis.com/sources.Docker
+    bearer_token: "ghp_xxxxxxxxxxxxxxxxxxxx"
+    images:
+    - myorg/myapp:latest
+    - myorg/frontend:v2.1.0
+  name: truffle-packages
+  type: SOURCE_TYPE_DOCKER
+  verify: true
 ```
 
 ---
@@ -126,18 +134,6 @@ trufflehog docker --image myorg/myapp:latest --bearer-token eyJ_xxxxxxxxxxxxxxxx
 #### 4. Docker Keychain
 
 Uses credentials from your local Docker configuration (`~/.docker/config.json`):
-
-**YAML Configuration:**
-```yaml
-sources:
-  - type: docker
-    name: local-docker-creds
-    docker:
-      docker_keychain: true
-      images:
-        - myregistry.com/private-image:latest
-        - docker.io/myorg/app:latest
-```
 
 **CLI Usage:**
 ```bash
@@ -159,6 +155,63 @@ docker login quay.io
 cat ~/.docker/config.json
 ```
 
+**YAML Configuration:**
+```yaml
+sources:
+- connection:
+    '@type': type.googleapis.com/sources.Docker
+    docker_keychain: true
+    images:
+    - myregistry.com/private-image:latest
+    - docker.io/myorg/app:latest
+  name: local-docker-creds
+  type: SOURCE_TYPE_DOCKER
+  verify: true
+```
+
+---
+
+### Namespace Scanning (This feature is currently in beta version and under testing)
+
+To scan **all images** under a namespace (organization or user):
+
+**CLI Usage:**
+```bash
+# If no registry prefix is provided, Docker Hub is used by default
+trufflehog docker --namespace myorg
+
+# For other registries, include the registry prefix (e.g., quay.io, ghcr.io)
+trufflehog docker --namespace quay.io/my_namespace
+```
+
+To include private images within that namespace:
+```bash
+trufflehog docker --namespace myorg --registry-token <access_token>
+```
+
+**YAML Configuration:**
+```yaml
+sources:
+- connection:
+    '@type': type.googleapis.com/sources.Docker
+    namespace: myorg
+    registry_token: "ghp_xxxxxxxxxxxxxxxxxxxx"
+  name: org-scan
+  type: SOURCE_TYPE_DOCKER
+  verify: true
+```
+
+Supported registries:
+- Docker Hub (`docker.io`)
+- Quay (`quay.io`)
+- GitHub Container Registry (`ghcr.io`)
+
+This mode automatically enumerates all repositories within the specified namespace before scanning.
+
+Note: According to the GHCR documentation, only GitHub Classic Personal Access Tokens (PATs) are currently supported for accessing container packages - including public ones.
+Source: [GitHub Roadmap Issue #558](https://github.com/github/roadmap/issues/558)
+
+---
 
 ### File Exclusion
 
@@ -200,6 +253,18 @@ trufflehog docker --image myregistry.com/private-image:latest --exclude-paths **
 trufflehog docker --image nginx:latest
 ```
 
+### Scanning All Images Under a Namespace (Beta Version)
+
+```bash
+trufflehog docker --namespace trufflesecurity
+```
+
+Including private images:
+
+```bash
+trufflehog docker --namespace trufflesecurity --registry-token ghp_xxxxxxxxxxxxxxxxxxxx
+```
+
 ### Scanning Multiple Images
 
 ```bash
@@ -215,10 +280,7 @@ trufflehog docker --image docker://myapp:local
 ### Scanning a Tarball
 
 ```bash
-# First, save an image to a tarball
 docker save myapp:latest -o myapp.tar
-
-# Then scan it
 trufflehog docker --image file:///path/to/myapp.tar
 ```
 
@@ -229,42 +291,41 @@ docker login my-registry.io
 trufflehog docker --image my-registry.io/private-app:v1.0.0
 ```
 
-## Testing Results
+## Debug Logs
 
-### Integration Test Results
+With debug on for this source (`debug: true` in the config), the scan logs:
 
-| Test Case | Status | Command/Configuration | Registry URL | Notes |
-|-----------|--------|----------------------|--------------|-------|
-| Scan remote image on DockerHub | ✅ Success | `--image <image_name>` | https://hub.docker.com/ | Public images work without authentication |
-| Scan specific tag of image on DockerHub | ✅ Success | `--image <image_name>:<tag_name>` | https://hub.docker.com/ | Tag specification working correctly |
-| Scan remote image on Quay.io | ✅ Success | `--image quay.io/prometheus/prometheus` | https://quay.io/search | Public Quay.io registry supported |
-| Scan multiple images | ✅ Success | `--image <image_name> --image <image_name>` | Multiple registries | Sequential scanning of multiple images |
-| Scan remote image on DockerHub with token | ✅ Success | Generate token using username and password | https://hub.docker.com/ | Basic auth with PAT working |
-| Scan private image on Quay | ⏸️ Halted | N/A | https://quay.io/ | RedHat requires paid account for private repos |
-| Scan private image on GHCR | ✅ Success | `--image ghcr.io/<image_name>` | https://github.com/packages | GitHub Container Registry |
+- `V(1)`: `Docker source initialized` with the config choices (the credential type only, never the credentials), and the start and end of a namespace listing with its image count.
+- `V(2)`: `Scanning image` with its layer and history entry counts, and `Finished scanning image` with its duration.
+- `V(3)`: `Scanning image history entry` for each history entry, and the start and end of each layer, with how many files it held, how many were skipped, and its duration.
+- `V(4)`: `Skipping file` with a `reason` (too large, or matches an exclude pattern), `Listed registry page` for each page of a namespace listing, `API request failed` (with `api=registry`) for any registry response of 400 or above or any network error (with the status, host, path, `Retry-After` and rate limit remaining), and `Retrying API request` for each namespace listing retry.
+- `V(5)`: `Loading image` with where it comes from (remote, daemon or tarball), and `Scanning file` for each file.
+
+Lines carry `image`, `tag`, `layer` and `file` where they apply. A `401` on `/v2/` is the normal auth challenge a registry sends before a token request, not an error on its own.
 
 ## Troubleshooting
 
 ### Common Issues
 
 **Issue**: Authentication failures with private registries
-
-**Solution**: Ensure credentials are correct and have pull permissions. Use `docker login` first when using Docker Keychain method.
+**Solution**: Ensure credentials are correct and have pull permissions. Use `docker login` first when using Docker Keychain.
 
 ---
 
 **Issue**: Out of memory errors with large images
-
 **Solution**: Reduce concurrency or scan smaller images. Consider increasing available memory.
 
 ---
 
 **Issue**: Slow scanning performance
-
 **Solution**: Enable concurrent processing, use local daemon instead of remote registry, or exclude unnecessary directories.
 
 ---
 
 **Issue**: Files not being scanned
-
 **Solution**: Check exclude patterns and file size limits. Verify files are under 50MB.
+
+---
+
+**Issue**: Cannot scan private image on Quay.io
+**Note**: Quay.io requires a paid account to access private repositories. (Not supported yet)

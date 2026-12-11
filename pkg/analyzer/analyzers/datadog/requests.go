@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"sync"
@@ -119,7 +120,11 @@ func makeDataDogRequest(client *http.Client, baseURL, endpoint, method, apiKey s
 	defer cancel()
 
 	// create request
-	req, err := http.NewRequestWithContext(ctx, method, baseURL+endpoint, http.NoBody)
+	url, err := url.JoinPath(baseURL, endpoint)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to build URL: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, http.NoBody)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -149,6 +154,11 @@ func makeDataDogRequest(client *http.Client, baseURL, endpoint, method, apiKey s
 	return responseBodyByte, resp.StatusCode, nil
 }
 
+// errUnexpectedStatus means a permission test got a status code that is in
+// neither its valid nor its invalid list, usually because Datadog changed the
+// endpoint's behavior.
+var errUnexpectedStatus = errors.New("unexpected status code")
+
 // RunTest executes an HTTP test against an API endpoint with provided headers
 func (h *HttpStatusTest) RunTest(client *http.Client, baseURL string, headers map[string]string) (bool, error) {
 	apiKey := headers[apiKeyHeader]
@@ -168,7 +178,50 @@ func (h *HttpStatusTest) RunTest(client *http.Client, baseURL string, headers ma
 	case slices.Contains(h.InvalidStatuses, statusCode):
 		return false, nil
 	default:
-		return false, fmt.Errorf("unexpected status code: %d", statusCode)
+		return false, fmt.Errorf("%w: %d", errUnexpectedStatus, statusCode)
+	}
+}
+
+// --------------------------------
+// Validate ApiKey
+// --------------------------------
+func ValidateApiKey(client *http.Client, baseURL, apiKey string) (bool, error) {
+	// Use a simple endpoint to test if the domain works
+	endpoint, err := url.JoinPath(baseURL, endpoints[ResourceTypeValidate])
+	if err != nil {
+		return false, fmt.Errorf("failed to build endpoint: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+
+	// Create request
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, http.NoBody)
+	if err != nil {
+		return false, err
+	}
+
+	// Add required keys in the header
+	req.Header.Set(apiKeyHeader, apiKey)
+
+	resp, err := client.Do(req)
+
+	if err != nil {
+		return false, err
+	}
+
+	defer func() {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	// If we get a response that's not a connection error, this domain works
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusForbidden:
+		return false, nil
+	default:
+		return false, fmt.Errorf("unable to validate api key with status code: %d", resp.StatusCode)
 	}
 }
 
@@ -237,17 +290,53 @@ func CapturePermissions(client *http.Client, baseURL, apiKey, appKey string, sec
 		appKeyHeader: appKey,
 	}
 
+	// A test that gets an unexpected status leaves that one permission out
+	// instead of failing the whole analysis. Those errors are returned with the
+	// permissions that were found. Request errors still stop the loop.
+	var unexpected []error
 	for _, scope := range scopes {
-		status, err := scope.HttpTest.RunTest(client, baseURL, headers)
-		if err != nil {
-			return fmt.Errorf("running test for scope %s: %w", scope.Name, err)
-		}
+		if scope.HttpTest.Endpoint != "" {
+			status, err := scope.HttpTest.RunTest(client, baseURL, headers)
+			if errors.Is(err, errUnexpectedStatus) {
+				unexpected = append(unexpected, fmt.Errorf("running test for scope %s: %w", scope.Name, err))
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("running test for scope %s: %w", scope.Name, err)
+			}
 
+			metadata := map[string]string{
+				"Resource": scope.Resource,
+			}
+
+			if status {
+				permission := Permission{
+					Name:        scope.Name,
+					Title:       scope.Title,
+					Description: scope.Description,
+					MetaData:    metadata,
+				}
+				permissions = append(permissions, permission)
+			}
+		}
+	}
+
+	secretInfo.Permissions = permissions
+	return errors.Join(unexpected...)
+}
+
+// API key is not finely grained, so we assign some default permissions
+func CaptureApiKeyPermissions(secretInfo *SecretInfo) error {
+	scopes, err := readInScopes()
+	if err != nil {
+		return fmt.Errorf("reading in scopes: %w", err)
+	}
+	permissions := make([]Permission, 0)
+	for _, scope := range scopes {
 		metadata := map[string]string{
 			"Resource": scope.Resource,
 		}
-
-		if status {
+		if scope.HttpTest.Endpoint == "" {
 			permission := Permission{
 				Name:        scope.Name,
 				Title:       scope.Title,
@@ -257,8 +346,7 @@ func CapturePermissions(client *http.Client, baseURL, apiKey, appKey string, sec
 			permissions = append(permissions, permission)
 		}
 	}
-
-	secretInfo.Permissions = permissions
+	secretInfo.Permissions = append(secretInfo.Permissions, permissions...)
 	return nil
 }
 

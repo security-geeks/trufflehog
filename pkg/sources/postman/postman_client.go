@@ -18,12 +18,15 @@ import (
 )
 
 const (
-	WORKSPACE_URL      = "https://api.getpostman.com/workspaces/%s"
-	ENVIRONMENTS_URL   = "https://api.getpostman.com/environments/%s"
-	COLLECTIONS_URL    = "https://api.getpostman.com/collections/%s"
-	userAgent          = "PostmanRuntime/7.26.8"
-	defaultContentType = "*"
+	WORKSPACE_URL                 = "https://api.getpostman.com/workspaces/%s"
+	ENVIRONMENTS_URL              = "https://api.getpostman.com/environments/%s"
+	COLLECTIONS_URL               = "https://api.getpostman.com/collections/%s"
+	userAgent                     = "PostmanRuntime/7.26.8"
+	defaultContentType            = "*"
+	abortScanAPIReqLimitThreshold = 0.8 // Abort scan if 80% of monthly api request limit is reached
 )
+
+var errAbortScanDueToAPIRateLimit = fmt.Errorf("aborting scan due to Postman API monthly requests limit being used over %f%%", abortScanAPIReqLimitThreshold*100)
 
 type Workspace struct {
 	Id              string      `json:"id"`
@@ -87,6 +90,8 @@ type Metadata struct {
 	FieldType       string // Path of the item type
 	fromLocal       bool
 	LocationType    source_metadatapb.PostmanLocationType // The distinct Postman location type that the item falls under
+	ResponseID      string
+	ResponseName    string
 }
 
 type Collection struct {
@@ -220,7 +225,7 @@ func NewClient(postmanToken string, metrics *metrics) *Client {
 		// Requests for large objects (usually collections) take a long time.  While we don't think that _every_
 		// request will take this long, some might take 5 seconds or more.  This seems reasonable, but we should
 		// be very cautious about bumping it further
-		HTTPClient:                        common.RetryableHTTPClientTimeout(30),
+		HTTPClient:                        common.RetryableHTTPClientTimeout(30, common.WithAPILogHooks("postman")),
 		Headers:                           bh,
 		WorkspaceAndCollectionRateLimiter: rate.NewLimiter(rate.Every(time.Second), 1),
 		GeneralRateLimiter:                rate.NewLimiter(rate.Every(time.Second/5), 1),
@@ -238,12 +243,13 @@ func (c *Client) NewRequest(ctx trContext.Context, urlStr string, headers map[st
 		return nil, err
 	}
 
-	var h = c.Headers
-	for k, v := range headers {
-		h[k] = v
+	// Set the per-request headers on the request only. Writing them into c.Headers
+	// would send them on every later request too, and the client is shared by
+	// requests that can run at the same time.
+	for k, v := range c.Headers {
+		req.Header.Set(k, v)
 	}
-
-	for k, v := range h {
+	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 
@@ -278,26 +284,13 @@ func (c *Client) getPostmanResponseBodyBytes(ctx trContext.Context, urlString st
 		}
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	c.Metrics.apiRequests.WithLabelValues(urlString).Inc()
 
-	rateLimitRemainingMonthValue := resp.Header.Get("RateLimit-Remaining-Month")
-	if rateLimitRemainingMonthValue == "" {
-		rateLimitRemainingMonthValue = resp.Header.Get("X-RateLimit-Remaining-Month")
-	}
-
-	if rateLimitRemainingMonthValue != "" {
-		rateLimitRemainingMonth, err := strconv.Atoi(rateLimitRemainingMonthValue)
-		if err != nil {
-			ctx.Logger().Error(err, "Couldn't convert RateLimit-Remaining-Month to an int",
-				"header_value", rateLimitRemainingMonthValue,
-			)
-		} else {
-			c.Metrics.apiMonthlyRequestsRemaining.WithLabelValues().Set(
-				float64(rateLimitRemainingMonth),
-			)
-		}
+	err = c.handleRateLimits(ctx, resp)
+	if err != nil {
+		return nil, err
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -305,7 +298,9 @@ func (c *Client) getPostmanResponseBodyBytes(ctx trContext.Context, urlString st
 		return nil, fmt.Errorf("could not read postman response body: %w", err)
 	}
 
-	ctx.Logger().V(4).Info("postman api response headers are available", "response_header", resp.Header)
+	// Don't log the response headers, they can hold cookies or tokens.
+	// handleRateLimits logs the rate limit we care about.
+	ctx.Logger().V(5).Info("Postman API response", "status_code", resp.StatusCode)
 
 	if err := checkResponseStatus(resp); err != nil {
 		return nil, err
@@ -313,10 +308,70 @@ func (c *Client) getPostmanResponseBodyBytes(ctx trContext.Context, urlString st
 	return body, nil
 }
 
+// handleRateLimits processes the rate limit headers from the Postman API response
+// and updates the client's metrics accordingly. If the monthly rate limit usage exceeds
+// the set threshold, an error is returned to abort further processing.
+func (c *Client) handleRateLimits(ctx trContext.Context, resp *http.Response) error {
+	rateLimitRemainingMonthValue := resp.Header.Get("RateLimit-Remaining-Month")
+	if rateLimitRemainingMonthValue == "" {
+		rateLimitRemainingMonthValue = resp.Header.Get("X-RateLimit-Remaining-Month")
+	}
+	if rateLimitRemainingMonthValue == "" {
+		ctx.Logger().V(5).Info("RateLimit-Remaining-Month header not found in response")
+		return nil
+	}
+
+	rateLimitRemainingMonth, err := strconv.Atoi(rateLimitRemainingMonthValue)
+	if err != nil {
+		ctx.Logger().Error(err, "Couldn't convert RateLimit-Remaining-Month to an int",
+			"header_value", rateLimitRemainingMonthValue,
+		)
+		return nil
+	}
+	ctx.Logger().V(4).Info("postman api monthly requests remaining", "remaining", rateLimitRemainingMonth)
+	c.Metrics.apiMonthlyRequestsRemaining.WithLabelValues().Set(
+		float64(rateLimitRemainingMonth),
+	)
+
+	rateLimitTotalMonthValue := resp.Header.Get("RateLimit-Limit-Month")
+	if rateLimitTotalMonthValue == "" {
+		rateLimitTotalMonthValue = resp.Header.Get("X-RateLimit-Limit-Month")
+	}
+	if rateLimitTotalMonthValue == "" {
+		ctx.Logger().V(5).Info("RateLimit-Limit-Month header not found in response")
+		return nil
+	}
+	rateLimitTotalMonth, err := strconv.Atoi(rateLimitTotalMonthValue)
+	if err != nil {
+		ctx.Logger().Error(err, "Couldn't convert RateLimit-Limit-Month to an int",
+			"header_value", rateLimitTotalMonthValue,
+		)
+		return nil
+	}
+
+	c.Metrics.apiMonthlyRequestsLimit.WithLabelValues().Set(
+		float64(rateLimitTotalMonth),
+	)
+
+	if rateLimitTotalMonth == 0 {
+		ctx.Logger().V(4).Info("RateLimit-Limit-Month is zero, cannot compute usage percentage")
+		return nil
+	}
+
+	// failsafe to abandon scan if we are over the threshold of monthly API requests used
+	percentageUsed := float64(rateLimitTotalMonth-rateLimitRemainingMonth) / float64(rateLimitTotalMonth)
+	if percentageUsed > abortScanAPIReqLimitThreshold {
+		ctx.Logger().V(1).Info("Monthly API limit threshold reached, aborting scan", "percent_used", percentageUsed*100)
+		return errAbortScanDueToAPIRateLimit
+	}
+
+	return nil
+}
+
 // EnumerateWorkspaces returns the workspaces for a given user (both private, public, team and personal).
 // Consider adding additional flags to support filtering.
 func (c *Client) EnumerateWorkspaces(ctx trContext.Context) ([]Workspace, error) {
-	ctx.Logger().V(2).Info("enumerating workspaces")
+	ctx.Logger().V(1).Info("Enumerating workspaces")
 	workspacesObj := struct {
 		Workspaces []Workspace `json:"workspaces"`
 	}{}
@@ -335,14 +390,17 @@ func (c *Client) EnumerateWorkspaces(ctx trContext.Context) ([]Workspace, error)
 	for i, workspace := range workspacesObj.Workspaces {
 		tempWorkspace, err := c.GetWorkspace(ctx, workspace.Id)
 		if err != nil {
+			// Stop at the monthly API limit, like every other loop. Moving on would
+			// spend more of the limit on the workspaces left.
+			if errors.Is(err, errAbortScanDueToAPIRateLimit) {
+				return nil, err
+			}
 			// Log and move on, because sometimes the Postman API seems to give us workspace IDs
 			// that we don't have access to, so we don't want to kill the scan because of it.
-			ctx.Logger().Error(err, "could not get workspace %q (%s) during enumeration", workspace.Name, workspace.Id)
+			ctx.Logger().Error(err, "Could not get workspace during enumeration", "workspace_id", workspace.Id, "workspace_name", workspace.Name)
 			continue
 		}
 		workspacesObj.Workspaces[i] = tempWorkspace
-
-		ctx.Logger().V(3).Info("individual workspace getting added to the slice", "workspace", workspacesObj.Workspaces[i])
 	}
 
 	return workspacesObj.Workspaces, nil
@@ -350,7 +408,7 @@ func (c *Client) EnumerateWorkspaces(ctx trContext.Context) ([]Workspace, error)
 
 // GetWorkspace returns the workspace for a given workspace
 func (c *Client) GetWorkspace(ctx trContext.Context, workspaceUUID string) (Workspace, error) {
-	ctx.Logger().V(2).Info("getting workspace", "workspace", workspaceUUID)
+	ctx.Logger().V(5).Info("Fetching workspace", "workspace_id", workspaceUUID)
 	obj := struct {
 		Workspace Workspace `json:"workspace"`
 	}{}
@@ -372,7 +430,7 @@ func (c *Client) GetWorkspace(ctx trContext.Context, workspaceUUID string) (Work
 
 // GetEnvironmentVariables returns the environment variables for a given environment
 func (c *Client) GetEnvironmentVariables(ctx trContext.Context, environment_uuid string) (VariableData, error) {
-	ctx.Logger().V(3).Info("getting environment variables", "environment_uuid", environment_uuid)
+	ctx.Logger().V(5).Info("Fetching environment", "environment_uuid", environment_uuid)
 	obj := struct {
 		VariableData VariableData `json:"environment"`
 	}{}
@@ -394,7 +452,7 @@ func (c *Client) GetEnvironmentVariables(ctx trContext.Context, environment_uuid
 
 // GetCollection returns the collection for a given collection
 func (c *Client) GetCollection(ctx trContext.Context, collection_uuid string) (Collection, error) {
-	ctx.Logger().V(3).Info("getting collection", "collection_uuid", collection_uuid)
+	ctx.Logger().V(5).Info("Fetching collection", "collection_uuid", collection_uuid)
 	obj := struct {
 		Collection Collection `json:"collection"`
 	}{}

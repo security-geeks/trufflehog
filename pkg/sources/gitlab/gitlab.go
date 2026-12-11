@@ -1,6 +1,7 @@
 package gitlab
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -8,6 +9,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
+
+	gogit "github.com/go-git/go-git/v5"
+	"github.com/gobwas/glob"
+	"github.com/hashicorp/golang-lru/v2/expirable"
+	gitlab "gitlab.com/gitlab-org/api/client-go"
+	"golang.org/x/oauth2"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/trufflesecurity/trufflehog/v3/pkg/common"
 	"github.com/trufflesecurity/trufflehog/v3/pkg/context"
@@ -19,19 +30,12 @@ import (
 	"github.com/trufflesecurity/trufflehog/v3/pkg/sanitizer"
 	"github.com/trufflesecurity/trufflehog/v3/pkg/sources"
 	"github.com/trufflesecurity/trufflehog/v3/pkg/sources/git"
-
-	gogit "github.com/go-git/go-git/v5"
-	"github.com/gobwas/glob"
-	gitlab "gitlab.com/gitlab-org/api/client-go"
-	"golang.org/x/sync/errgroup"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 )
 
 const SourceType = sourcespb.SourceType_SOURCE_TYPE_GITLAB
 
-// This is the URL for gitlab hosted at gitlab.com
-const gitlabBaseURL = "https://gitlab.com/"
+// Base URL for GitLab Cloud (hosted at gitlab.com)
+const gitlabCloudBaseURL = "https://gitlab.com/"
 
 type Source struct {
 	name     string
@@ -39,13 +43,18 @@ type Source struct {
 	jobID    sources.JobID
 	verify   bool
 
-	authMethod   string
-	user         string
-	password     string
-	token        string
-	url          string
-	repos        []string
-	groupIds     []string
+	authMethod string
+	user       string
+	password   string
+	token      string
+	url        string
+	repos      []string
+	groupIds   []string
+
+	// These lists are checked both during enumeration and when ChunkUnit is called. This means that if they're modified
+	// between enumeration and individual unit scans, units will be scanned only if they pass the filter during
+	// enumeration and also if they pass the filter during unit scanning. This means that units can be "removed" from
+	// the enumerated list post-enumeration by modifying the filters, but they can never be added post-enumeration.
 	ignoreRepos  []string
 	includeRepos []string
 
@@ -65,13 +74,22 @@ type Source struct {
 	sources.CommonSourceUnitUnmarshaller
 
 	useAuthInUrl bool
-
-	clonePath string
-	noCleanup bool
+	clonePath    string
+	noCleanup    bool
 
 	printLegacyJSON bool
 
-	projectsPerPage int
+	projectsPerPage int64
+
+	// cache of repo URL to project info, used when generating metadata for chunks
+	projectMetadataCache *expirable.LRU[string, *projectMetadata]
+}
+
+// projectMetadata represents GitLab project metadata.
+type projectMetadata struct {
+	id    int64
+	name  string
+	owner string
 }
 
 // WithCustomContentWriter sets the useCustomContentWriter flag on the source.
@@ -174,7 +192,7 @@ func (s *Source) Init(ctx context.Context, name string, jobId sources.JobID, sou
 	s.clonePath = conn.GetClonePath()
 	s.noCleanup = conn.GetNoCleanup()
 	s.printLegacyJSON = conn.GetPrintLegacyJson()
-	s.projectsPerPage = int(feature.GitlabProjectsPerPage.Load())
+	s.projectsPerPage = feature.GitlabProjectsPerPage.Load()
 
 	if s.projectsPerPage > 100 {
 		return fmt.Errorf("invalid config: maximum allowed projects per page for gitlab is 100")
@@ -182,9 +200,6 @@ func (s *Source) Init(ctx context.Context, name string, jobId sources.JobID, sou
 
 	// configuration uses the inverse logic of the `useAuthInUrl` flag.
 	s.useAuthInUrl = !conn.RemoveAuthInUrl
-
-	ctx.Logger().V(3).Info("setting ignore repos patterns", "patterns", s.ignoreRepos)
-	ctx.Logger().V(3).Info("setting include repos patterns", "patterns", s.includeRepos)
 
 	switch cred := conn.GetCredential().(type) {
 	case *sourcespb.GitLab_Token:
@@ -212,6 +227,22 @@ func (s *Source) Init(ctx context.Context, name string, jobId sources.JobID, sou
 		return err
 	}
 
+	// log only the endpoint's host, since the URL can hold user info
+	var endpointHost string
+	if u, err := url.Parse(s.url); err == nil {
+		endpointHost = u.Host
+	}
+	ctx.Logger().V(1).Info("GitLab source initialized",
+		"auth_method", s.authMethod,
+		"endpoint_host", endpointHost,
+		"repo_count", len(s.repos),
+		"group_count", len(s.groupIds),
+		"include_repos", s.includeRepos,
+		"ignore_repos", s.ignoreRepos,
+		"enumerate_shared_projects", s.enumerateSharedProjects,
+		"projects_per_page", s.projectsPerPage,
+	)
+
 	cfg := &git.Config{
 		SourceName:   s.name,
 		JobID:        s.jobID,
@@ -221,19 +252,39 @@ func (s *Source) Init(ctx context.Context, name string, jobId sources.JobID, sou
 		SkipBinaries: conn.GetSkipBinaries(),
 		SkipArchives: conn.GetSkipArchives(),
 		Concurrency:  concurrency,
-		SourceMetadataFunc: func(file, email, commit, timestamp, repository, repositoryLocalPath string, line int64) *source_metadatapb.MetaData {
+		SourceMetadataFunc: func(info git.SourceMetadataInfo) *source_metadatapb.MetaData {
+			gitlabMetadata := &source_metadatapb.Gitlab{
+				Commit:              sanitizer.UTF8(info.Commit),
+				File:                sanitizer.UTF8(info.File),
+				Email:               sanitizer.UTF8(info.Email),
+				Repository:          sanitizer.UTF8(info.Repository),
+				RepositoryLocalPath: sanitizer.UTF8(info.RepositoryLocalPath),
+				Link:                giturl.GenerateLink(info.Repository, info.Commit, info.File, info.Line),
+				Timestamp:           sanitizer.UTF8(info.Timestamp),
+				Line:                info.Line,
+			}
+			// check for project metadata in the cache
+			project, ok := s.projectMetadataCache.Get(info.Repository)
+			if !ok {
+				// Long-running scans of a single large repo can outlive the
+				// cache TTL between the initial ensureProjectInCache call and
+				// later chunks from that same repo. Repopulate on miss.
+				s.ensureProjectInCache(ctx, info.Repository)
+				project, ok = s.projectMetadataCache.Get(info.Repository)
+			}
+			if ok {
+				ctx.Logger().V(5).Info("cache hit inside source metadata func: found project metadata in the cache", "cache_key", info.Repository)
+				gitlabMetadata.ProjectId = project.id
+				gitlabMetadata.ProjectName = project.name
+				gitlabMetadata.ProjectOwner = project.owner
+			} else {
+				ctx.Logger().Error(errors.New("failed to get repo metadata from cache"),
+					"cache miss: not found project metadata in the cache", "cache_key", info.Repository)
+			}
+
 			return &source_metadatapb.MetaData{
 				Data: &source_metadatapb.MetaData_Gitlab{
-					Gitlab: &source_metadatapb.Gitlab{
-						Commit:              sanitizer.UTF8(commit),
-						File:                sanitizer.UTF8(file),
-						Email:               sanitizer.UTF8(email),
-						Repository:          sanitizer.UTF8(repository),
-						RepositoryLocalPath: sanitizer.UTF8(repositoryLocalPath),
-						Link:                giturl.GenerateLink(repository, commit, file, line),
-						Timestamp:           sanitizer.UTF8(timestamp),
-						Line:                line,
-					},
+					Gitlab: gitlabMetadata,
 				},
 			}
 		},
@@ -242,13 +293,19 @@ func (s *Source) Init(ctx context.Context, name string, jobId sources.JobID, sou
 	}
 	s.git = git.NewGit(cfg)
 
+	s.projectMetadataCache = expirable.NewLRU[string, *projectMetadata](
+		15000, // upto 15000 entries
+		nil,
+		60*time.Minute, // time-based expiration - 1 hour
+	)
+
 	return nil
 }
 
 // Chunks emits chunks of bytes over a channel.
 func (s *Source) Chunks(ctx context.Context, chunksChan chan *sources.Chunk, targets ...sources.ChunkingTarget) error {
 	// Start client.
-	apiClient, err := s.newClient()
+	apiClient, err := s.newClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -264,7 +321,7 @@ func (s *Source) Chunks(ctx context.Context, chunksChan chan *sources.Chunk, tar
 	// Get repo within target.
 	repos, errs := normalizeRepos(s.repos)
 	for _, repoErr := range errs {
-		ctx.Logger().Info("error normalizing repo", "error", repoErr)
+		ctx.Logger().Error(repoErr, "error normalizing repo")
 	}
 
 	// End early if we had errors getting specified repos but none were validated.
@@ -274,7 +331,7 @@ func (s *Source) Chunks(ctx context.Context, chunksChan chan *sources.Chunk, tar
 
 	// Get all repos if not specified.
 	if len(repos) == 0 {
-		ctx.Logger().Info("no repositories configured, enumerating")
+		ctx.Logger().V(1).Info("no repositories configured, enumerating")
 		ignoreRepo := buildIgnorer(s.includeRepos, s.ignoreRepos, func(err error, pattern string) {
 			ctx.Logger().Error(err, "could not compile include/exclude repo glob", "glob", pattern)
 		})
@@ -292,6 +349,13 @@ func (s *Source) Chunks(ctx context.Context, chunksChan chan *sources.Chunk, tar
 
 	} else {
 		gitlabReposEnumerated.WithLabelValues(s.name).Set(float64(len(repos)))
+		// Ensure project details for the specified repositories are cached.
+		// This is required to populate metadata during chunking.
+		// Note: Repository URLs are already normalized, so the cache check
+		// uses the normalized repo URL directly.
+		for _, repo := range repos {
+			s.ensureProjectInCache(ctx, repo)
+		}
 	}
 
 	s.repos = repos
@@ -361,7 +425,7 @@ func (s *Source) scanTarget(ctx context.Context, client *gitlab.Client, target s
 			SourceMetadata: &source_metadatapb.MetaData{
 				Data: &source_metadatapb.MetaData_Gitlab{Gitlab: meta},
 			},
-			Verify: s.verify,
+			SourceVerify: s.verify,
 		}
 
 		if err := common.CancellableWrite(ctx, chunksChan, chunk); err != nil {
@@ -376,12 +440,12 @@ func (s *Source) Validate(ctx context.Context) []error {
 	// The client is only used to query Gitlab for a repo list - it's not used to actually clone anything. Thus, we
 	// don't use it if there is a list of explicitly configured repos. However, constructing it validates that the
 	// configured authentication method is sensible, so we'll do it here.
-	apiClient, err := s.newClient()
+	apiClient, err := s.newClient(ctx)
 	if err != nil {
 		return []error{err}
 	}
 
-	_, _, err = apiClient.Users.CurrentUser()
+	_, _, err = apiClient.Users.CurrentUser(gitlab.WithContext(ctx))
 	if err != nil {
 		return []error{fmt.Errorf("gitlab authentication failed using method %v: %w", s.authMethod, err)}
 	}
@@ -442,18 +506,32 @@ func (s *Source) Validate(ctx context.Context) []error {
 	return errs
 }
 
-func (s *Source) newClient() (*gitlab.Client, error) {
+func (s *Source) newClient(ctx context.Context) (*gitlab.Client, error) {
 	// Initialize a new api instance.
 	switch s.authMethod {
 	case "OAUTH":
-		apiClient, err := gitlab.NewOAuthClient(s.token, gitlab.WithBaseURL(s.url))
+		ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: s.token})
+		apiClient, err := gitlab.NewAuthSourceClient(
+			gitlab.OAuthTokenSource{TokenSource: ts},
+			gitlab.WithBaseURL(s.url),
+			gitlab.WithCustomRetryWaitMinMax(time.Second, 5*time.Second),
+			gitlab.WithCustomRetryMax(3),
+			gitlab.WithRequestLogHook(common.APIRequestLogHook("gitlab")),
+			gitlab.WithResponseLogHook(common.APIResponseLogHook("gitlab")),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("could not create Gitlab OAUTH client for %q: %w", s.url, err)
 		}
 		return apiClient, nil
-
 	case "BASIC_AUTH":
-		apiClient, err := gitlab.NewBasicAuthClient(s.user, s.password, gitlab.WithBaseURL(s.url))
+		apiClient, err := gitlab.NewAuthSourceClient(
+			&gitlab.PasswordCredentialsAuthSource{Username: s.user, Password: s.password},
+			gitlab.WithBaseURL(s.url),
+			gitlab.WithCustomRetryWaitMinMax(time.Second, 5*time.Second),
+			gitlab.WithCustomRetryMax(3),
+			gitlab.WithRequestLogHook(common.APIRequestLogHook("gitlab")),
+			gitlab.WithResponseLogHook(common.APIResponseLogHook("gitlab")),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("could not create Gitlab BASICAUTH client for %q: %w", s.url, err)
 		}
@@ -461,12 +539,20 @@ func (s *Source) newClient() (*gitlab.Client, error) {
 		// will not work. In this case, we test to see if basic auth would work, and if it does not,
 		// we proceed with an OAuth client using the access_token (s.password) as the token.
 		// At this point, s.token is already set to s.password
-		if s.basicAuthSuccessful(apiClient) {
+		if s.basicAuthSuccessful(ctx, apiClient) {
 			return apiClient, nil
 		}
 		fallthrough
 	case "TOKEN":
-		apiClient, err := gitlab.NewOAuthClient(s.token, gitlab.WithBaseURL(s.url))
+		ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: s.token})
+		apiClient, err := gitlab.NewAuthSourceClient(
+			gitlab.OAuthTokenSource{TokenSource: ts},
+			gitlab.WithBaseURL(s.url),
+			gitlab.WithCustomRetryWaitMinMax(time.Second, 5*time.Second),
+			gitlab.WithCustomRetryMax(3),
+			gitlab.WithRequestLogHook(common.APIRequestLogHook("gitlab")),
+			gitlab.WithResponseLogHook(common.APIResponseLogHook("gitlab")),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("could not create Gitlab TOKEN client for %q: %w", s.url, err)
 		}
@@ -477,8 +563,8 @@ func (s *Source) newClient() (*gitlab.Client, error) {
 	}
 }
 
-func (s *Source) basicAuthSuccessful(apiClient *gitlab.Client) bool {
-	user, resp, err := apiClient.Users.CurrentUser()
+func (s *Source) basicAuthSuccessful(ctx context.Context, apiClient *gitlab.Client) bool {
+	user, resp, err := apiClient.Users.CurrentUser(gitlab.WithContext(ctx))
 	if err != nil {
 		return false
 	}
@@ -501,12 +587,12 @@ func (s *Source) getAllProjectRepos(
 ) error {
 	gitlabReposEnumerated.WithLabelValues(s.name).Set(0)
 	// Projects without repo will get user projects, groups projects, and subgroup projects.
-	user, _, err := apiClient.Users.CurrentUser()
+	user, _, err := apiClient.Users.CurrentUser(gitlab.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("unable to authenticate using %s: %w", s.authMethod, err)
 	}
 
-	uniqueProjects := make(map[int]*gitlab.Project)
+	uniqueProjects := make(map[int64]*gitlab.Project)
 	// Record the projectsWithNamespace for logging.
 	var projectsWithNamespace []string
 
@@ -518,19 +604,19 @@ func (s *Source) getAllProjectRepos(
 				"project_name", proj.NameWithNamespace)
 			// Skip projects we've already seen.
 			if _, exists := uniqueProjects[proj.ID]; exists {
-				ctx.Logger().V(3).Info("skipping project", "reason", "ID already seen")
+				ctx.Logger().V(4).Info("skipping project", "reason", "ID already seen")
 				continue
 			}
 			// Skip projects configured to be ignored.
 			if ignoreRepo(proj.PathWithNamespace) {
-				ctx.Logger().V(3).Info("skipping project", "reason", "ignored in config")
+				ctx.Logger().V(4).Info("skipping project", "reason", "ignored in config")
 				continue
 			}
 			// Record that we've seen this project.
 			uniqueProjects[proj.ID] = proj
 			// Report an error if we could not convert the project into a URL.
 			if _, err := url.Parse(proj.HTTPURLToRepo); err != nil {
-				ctx.Logger().V(3).Info("skipping project",
+				ctx.Logger().V(4).Info("skipping project",
 					"reason", "URL parse failure",
 					"url", proj.HTTPURLToRepo,
 					"parse_error", err)
@@ -543,6 +629,10 @@ func (s *Source) getAllProjectRepos(
 			}
 			// Report the unit.
 			ctx.Logger().V(3).Info("accepting project")
+
+			// Cache the GitLab project metadata.
+			s.cacheGitlabProjectMetadata(ctx, proj)
+
 			unit := git.SourceUnit{Kind: git.UnitRepo, ID: proj.HTTPURLToRepo}
 			gitlabReposEnumerated.WithLabelValues(s.name).Inc()
 			projectsWithNamespace = append(projectsWithNamespace, proj.NameWithNamespace)
@@ -560,16 +650,21 @@ func (s *Source) getAllProjectRepos(
 	listOpts := gitlab.ListOptions{PerPage: s.projectsPerPage}
 
 	projectQueryOptions := &gitlab.ListProjectsOptions{OrderBy: gitlab.Ptr(orderBy), ListOptions: listOpts}
-	for {
-		userProjects, res, err := apiClient.Projects.ListUserProjects(user.ID, projectQueryOptions)
+	for page := 1; ; page++ {
+		userProjects, res, err := apiClient.Projects.ListUserProjects(user.ID, projectQueryOptions, gitlab.WithContext(ctx))
 		if err != nil {
+			// a cancelled scan fails every call left, so stop instead of
+			// reporting each one as a listing error
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			err = fmt.Errorf("received error on listing user projects: %w", err)
 			if err := reporter.UnitErr(ctx, err); err != nil {
 				return err
 			}
 			break
 		}
-		ctx.Logger().V(3).Info("listed user projects", "count", len(userProjects))
+		ctx.Logger().V(4).Info("listed user projects", "page", page, "count", len(userProjects))
 		if err := processProjects(ctx, userProjects); err != nil {
 			return err
 		}
@@ -586,26 +681,29 @@ func (s *Source) getAllProjectRepos(
 		Owned:        gitlab.Ptr(false),
 	}
 
-	if s.url != gitlabBaseURL {
+	if s.url != gitlabCloudBaseURL {
 		listGroupsOptions.AllAvailable = gitlab.Ptr(true)
 	}
 
-	ctx.Logger().Info("beginning group enumeration",
+	ctx.Logger().V(1).Info("beginning group enumeration",
 		"list_options", listOpts,
 		"all_available", *listGroupsOptions.AllAvailable)
 	gitlabGroupsEnumerated.WithLabelValues(s.name).Set(0)
 
 	var groups []*gitlab.Group
-	for {
-		groupList, res, err := apiClient.Groups.ListGroups(&listGroupsOptions)
+	for page := 1; ; page++ {
+		groupList, res, err := apiClient.Groups.ListGroups(&listGroupsOptions, gitlab.WithContext(ctx))
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			err = fmt.Errorf("received error on listing groups, you probably don't have permissions to do that: %w", err)
 			if err := reporter.UnitErr(ctx, err); err != nil {
 				return err
 			}
 			break
 		}
-		ctx.Logger().V(3).Info("listed groups", "count", len(groupList))
+		ctx.Logger().V(4).Info("listed groups", "page", page, "count", len(groupList))
 		groups = append(groups, groupList...)
 		gitlabGroupsEnumerated.WithLabelValues(s.name).Add(float64(len(groupList)))
 		listGroupsOptions.Page = res.NextPage
@@ -614,19 +712,22 @@ func (s *Source) getAllProjectRepos(
 		}
 	}
 
-	ctx.Logger().Info("got groups", "group_count", len(groups))
+	ctx.Logger().V(1).Info("got groups", "group_count", len(groups))
 
 	for _, group := range groups {
-		ctx := context.WithValue(ctx, "group_id", group.ID)
+		ctx := context.WithValues(ctx, "group_id", group.ID)
 		listGroupProjectOptions := &gitlab.ListGroupProjectsOptions{
 			ListOptions:      listOpts,
 			OrderBy:          gitlab.Ptr(orderBy),
 			IncludeSubGroups: gitlab.Ptr(true),
 			WithShared:       gitlab.Ptr(s.enumerateSharedProjects),
 		}
-		for {
-			grpPrjs, res, err := apiClient.Groups.ListGroupProjects(group.ID, listGroupProjectOptions)
+		for page := 1; ; page++ {
+			grpPrjs, res, err := apiClient.Groups.ListGroupProjects(group.ID, listGroupProjectOptions, gitlab.WithContext(ctx))
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				err = fmt.Errorf(
 					"received error on listing group projects for %q, you probably don't have permissions to do that: %w",
 					group.FullPath, err,
@@ -636,7 +737,7 @@ func (s *Source) getAllProjectRepos(
 				}
 				break
 			}
-			ctx.Logger().V(3).Info("listed group projects", "count", len(grpPrjs))
+			ctx.Logger().V(4).Info("listed group projects", "page", page, "count", len(grpPrjs))
 			if err := processProjects(ctx, grpPrjs); err != nil {
 				return err
 			}
@@ -673,73 +774,93 @@ func (s *Source) getAllProjectReposV2(
 
 	projectQueryOptions := &gitlab.ListProjectsOptions{
 		ListOptions: listOpts,
-		Membership:  gitlab.Ptr(true),
+		// Return only limited fields for each project
+		Simple: gitlab.Ptr(true),
 	}
 
-	// for non gitlab.com instances, include all available projects (public + membership).
-	if s.url != gitlabBaseURL {
-		projectQueryOptions.Membership = gitlab.Ptr(false)
+	// for gitlab.com instance, include only projects where the user is a member.
+	if s.url == gitlabCloudBaseURL {
+		projectQueryOptions.Membership = gitlab.Ptr(true)
 	}
 
-	ctx.Logger().Info("starting projects enumeration",
-		"list_options", listOpts,
-		"all_available", *projectQueryOptions.Membership)
+	ctx.Logger().V(1).Info("starting projects enumeration",
+		"list_options", listOpts)
 
-	// https://pkg.go.dev/gitlab.com/gitlab-org/api/client-go#Scan2
-	projectsIter := gitlab.Scan2(func(p gitlab.PaginationOptionFunc) ([]*gitlab.Project, *gitlab.Response, error) {
-		return apiClient.Projects.ListProjects(projectQueryOptions, p, gitlab.WithContext(ctx))
-	})
-
+	// totalCount tracks the total number of projects processed by this enumeration.
+	// It includes all projects fetched from the API, even those later skipped by ignore rules.
 	totalCount := 0
 
-	// process each project
-	for project, projectErr := range projectsIter {
-		if projectErr != nil {
-			err := fmt.Errorf("error during project enumeration: %w", projectErr)
+	requestOptions := []gitlab.RequestOptionFunc{gitlab.WithContext(ctx)}
 
-			if reportErr := reporter.UnitErr(ctx, err); reportErr != nil {
-				return reportErr
-			}
-
-			continue
-		}
-
-		totalCount++
-
-		projCtx := context.WithValues(ctx,
-			"project_id", project.ID,
-			"project_name", project.NameWithNamespace)
-
-		// skip projects configured to be ignored.
-		if ignoreRepo(project.PathWithNamespace) {
-			projCtx.Logger().V(3).Info("skipping project", "reason", "ignored in config")
-
-			continue
-		}
-
-		// report an error if we could not convert the project into a URL.
-		if _, err := url.Parse(project.HTTPURLToRepo); err != nil {
-			projCtx.Logger().V(3).Info("skipping project",
-				"reason", "URL parse failure",
-				"url", project.HTTPURLToRepo,
-				"parse_error", err)
-
-			err = fmt.Errorf("could not parse url %q given by project: %w", project.HTTPURLToRepo, err)
+	// Pagination loop: Continue fetching pages until the API indicates there are no more.
+	for page := 1; ; page++ {
+		// Fetch a page of projects from the GitLab API using the current query options.
+		projects, resp, err := apiClient.Projects.ListProjects(projectQueryOptions, requestOptions...)
+		if err != nil {
+			err = fmt.Errorf("received error on listing projects, you might not have permissions to do that: %w", err)
 			if err := reporter.UnitErr(ctx, err); err != nil {
 				return err
 			}
-
-			continue
+			// break on error as with error we will not have any response and no next page
+			break
 		}
 
-		// report the unit.
-		projCtx.Logger().V(3).Info("accepting project")
+		// Log the batch size for debugging and monitoring.
+		ctx.Logger().V(4).Info("listed projects batch", "page", page, "batch_size", len(projects), "running_total", totalCount)
+		// Process each project in the current page.
+		for _, project := range projects {
+			projCtx := context.WithValues(ctx,
+				"project_id", project.ID,
+				"project_name", project.NameWithNamespace)
 
-		unit := git.SourceUnit{Kind: git.UnitRepo, ID: project.HTTPURLToRepo}
-		gitlabReposEnumerated.WithLabelValues(s.name).Inc()
+			totalCount++
 
-		if err := reporter.UnitOk(ctx, unit); err != nil {
-			return err
+			// skip projects configured to be ignored.
+			if ignoreRepo(project.PathWithNamespace) {
+				projCtx.Logger().V(4).Info("skipping project", "reason", "ignored in config")
+
+				continue
+			}
+
+			// report an error if we could not convert the project into a URL.
+			if _, err := url.Parse(project.HTTPURLToRepo); err != nil {
+				projCtx.Logger().V(4).Info("skipping project",
+					"reason", "URL parse failure",
+					"url", project.HTTPURLToRepo,
+					"parse_error", err)
+
+				err = fmt.Errorf("could not parse url %q given by project: %w", project.HTTPURLToRepo, err)
+				if err := reporter.UnitErr(ctx, err); err != nil {
+					return err
+				}
+
+				continue
+			}
+
+			// report the unit.
+			projCtx.Logger().V(3).Info("accepting project")
+
+			// Cache the GitLab project metadata.
+			s.cacheGitlabProjectMetadata(projCtx, project)
+
+			unit := git.SourceUnit{Kind: git.UnitRepo, ID: project.HTTPURLToRepo}
+			gitlabReposEnumerated.WithLabelValues(s.name).Inc()
+
+			if err := reporter.UnitOk(ctx, unit); err != nil {
+				return err
+			}
+		}
+
+		// if next page is empty, break the loop
+		if resp == nil || resp.NextLink == "" {
+			// No more pages to fetch. This is the normal loop exit condition.
+			// It also acts as a safety stop if the current request failed.
+			break
+		}
+		// Only update the token for the next page if we have a valid, non-empty link.
+		requestOptions = []gitlab.RequestOptionFunc{
+			gitlab.WithContext(ctx),
+			gitlab.WithKeysetPaginationParameters(resp.NextLink),
 		}
 	}
 
@@ -775,11 +896,11 @@ func (s *Source) getAllProjectReposInGroups(
 	}
 
 	// For non gitlab.com instances, you might want to adjust access levels
-	if s.url != gitlabBaseURL {
+	if s.url != gitlabCloudBaseURL {
 		projectOpts.MinAccessLevel = gitlab.Ptr(gitlab.GuestPermissions)
 	}
 
-	ctx.Logger().Info("starting group projects enumeration",
+	ctx.Logger().V(1).Info("starting group projects enumeration",
 		"group_ids", s.groupIds,
 		"include_subgroups", true,
 		"list_options", listOpts)
@@ -788,11 +909,14 @@ func (s *Source) getAllProjectReposInGroups(
 		groupCtx := context.WithValues(ctx, "group_id", groupID)
 
 		projectOpts.Page = 0
-		groupCtx.Logger().V(2).Info("processing group", "group_id", groupID)
+		groupCtx.Logger().V(2).Info("processing group")
 
-		for {
-			projects, res, err := apiClient.Groups.ListGroupProjects(groupID, projectOpts)
+		for page := 1; ; page++ {
+			projects, res, err := apiClient.Groups.ListGroupProjects(groupID, projectOpts, gitlab.WithContext(groupCtx))
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				err = fmt.Errorf("received error on listing projects for group %s: %w", groupID, err)
 				if err := reporter.UnitErr(ctx, err); err != nil {
 					return err
@@ -800,29 +924,28 @@ func (s *Source) getAllProjectReposInGroups(
 				break
 			}
 
-			groupCtx.Logger().V(3).Info("listed group projects", "count", len(projects))
+			groupCtx.Logger().V(4).Info("listed group projects", "page", page, "count", len(projects))
 
 			for _, proj := range projects {
-				projCtx := context.WithValues(ctx,
+				projCtx := context.WithValues(groupCtx,
 					"project_id", proj.ID,
-					"project_name", proj.NameWithNamespace,
-					"group_id", groupID)
+					"project_name", proj.NameWithNamespace)
 
 				if processedProjects[proj.HTTPURLToRepo] {
-					projCtx.Logger().V(3).Info("skipping project", "reason", "already processed")
+					projCtx.Logger().V(4).Info("skipping project", "reason", "already processed")
 					continue
 				}
 				processedProjects[proj.HTTPURLToRepo] = true
 
 				// skip projects configured to be ignored.
 				if ignoreRepo(proj.PathWithNamespace) {
-					projCtx.Logger().V(3).Info("skipping project", "reason", "ignored in config")
+					projCtx.Logger().V(4).Info("skipping project", "reason", "ignored in config")
 					continue
 				}
 
 				// report an error if we could not convert the project into a URL.
 				if _, err := url.Parse(proj.HTTPURLToRepo); err != nil {
-					projCtx.Logger().V(3).Info("skipping project",
+					projCtx.Logger().V(4).Info("skipping project",
 						"reason", "URL parse failure",
 						"url", proj.HTTPURLToRepo,
 						"parse_error", err)
@@ -836,6 +959,9 @@ func (s *Source) getAllProjectReposInGroups(
 
 				// report the unit.
 				projCtx.Logger().V(3).Info("accepting project")
+
+				// Cache the GitLab project metadata.
+				s.cacheGitlabProjectMetadata(projCtx, proj)
 
 				unit := git.SourceUnit{Kind: git.UnitRepo, ID: proj.HTTPURLToRepo}
 				gitlabReposEnumerated.WithLabelValues(s.name).Inc()
@@ -869,16 +995,18 @@ func (s *Source) scanRepos(ctx context.Context, chunksChan chan *sources.Chunk) 
 	for i, repo := range s.repos {
 		repoURL := repo
 		s.jobPool.Go(func() error {
-			logger := ctx.Logger().WithValues("repo", repoURL)
+			// only for this source's own lines: the git calls below get ctx,
+			// since git adds its own repo field with any password stripped
+			repoCtx := context.WithValues(ctx, "repo", repoURL)
 			if common.IsDone(ctx) {
 				// We are returning nil instead of the scanErrors slice here because
 				// we don't want to mark this scan as errored if we cancelled it.
-				logger.V(2).Info("Skipping repo because context was cancelled")
+				repoCtx.Logger().V(4).Info("Skipping repo", "reason", "scan cancelled")
 				return nil
 			}
 
 			if len(repoURL) == 0 {
-				logger.V(2).Info("Skipping empty repo")
+				repoCtx.Logger().V(4).Info("Skipping repo", "reason", "empty repo URL")
 				return nil
 			}
 
@@ -914,18 +1042,24 @@ func (s *Source) scanRepos(ctx context.Context, chunksChan chan *sources.Chunk) 
 			// if legacy JSON is enabled, don't remove the directory because we need it for outputting legacy JSON.
 			if !s.printLegacyJSON {
 				if strings.HasPrefix(path, filepath.Join(os.TempDir(), "trufflehog")) || (!s.noCleanup && s.clonePath != "") {
-					defer os.RemoveAll(path)
+					defer func() { _ = os.RemoveAll(path) }()
 				}
 			}
 
-			logger.V(2).Info("starting scan", "num", i+1, "total", len(s.repos))
+			// Re-populate the cache if the entry expired since it was first
+			// cached during enumeration; scanRepos can run for hours on
+			// large orgs, longer than the cache's TTL.
+			s.ensureProjectInCache(ctx, repoURL)
+
+			repoCtx.Logger().V(2).Info("starting scan", "num", i+1, "total", len(s.repos))
+			start := time.Now()
 			if err = s.git.ScanRepo(ctx, repo, path, s.scanOptions, sources.ChanReporter{Ch: chunksChan}); err != nil {
 				scanErrs.Add(err)
 				return nil
 			}
 			gitlabReposScanned.WithLabelValues(s.name).Inc()
 
-			logger.V(2).Info("completed scan", "num", i+1, "total", len(s.repos))
+			repoCtx.Logger().V(2).Info("completed scan", "num", i+1, "total", len(s.repos), "duration", time.Since(start))
 			return nil
 		})
 	}
@@ -959,84 +1093,13 @@ func (s *Source) WithScanOptions(scanOptions *git.ScanOptions) {
 	s.scanOptions = scanOptions
 }
 
-func buildIgnorer(include, exclude []string, onCompile func(err error, pattern string)) func(repo string) bool {
-
-	// compile and load globRepoFilter
-	globRepoFilter := newGlobRepoFilter(include, exclude, onCompile)
-
-	f := func(repo string) bool {
-		if !globRepoFilter.includeRepo(repo) || globRepoFilter.ignoreRepo(repo) {
-			return true
-		}
-		return false
-	}
-
-	return f
-}
-
-func normalizeRepos(repos []string) ([]string, []error) {
-	// Optimistically allocate space for all valid repositories.
-	validRepos := make([]string, 0, len(repos))
-	var errs []error
-	for _, prj := range repos {
-		repo, err := giturl.NormalizeGitlabRepo(prj)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("unable to normalize gitlab repo url %q: %w", prj, err))
-			continue
-		}
-
-		validRepos = append(validRepos, repo)
-	}
-	return validRepos, errs
-}
-
-// normalizeGitlabEndpoint ensures that if an endpoint is going to gitlab.com, we use https://gitlab.com/ as the endpoint.
-// If we see the protocol is http, we error, because this shouldn't be used.
-// Otherwise, it ensures we are using https as our protocol, if none was provided.
-func normalizeGitlabEndpoint(gitlabEndpoint string) (string, error) {
-	if gitlabEndpoint == "" {
-		return gitlabBaseURL, nil
-	}
-
-	gitlabURL, err := url.Parse(gitlabEndpoint)
-	if err != nil {
-		return "", err
-	}
-
-	// We probably didn't receive a URL with a scheme, which messed up the parsing.
-	if gitlabURL.Host == "" {
-		gitlabURL, err = url.Parse("https://" + gitlabEndpoint)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	// If the host is gitlab.com, this is the cloud version, which has only one valid endpoint.
-	if gitlabURL.Host == "gitlab.com" {
-		return gitlabBaseURL, nil
-	}
-
-	// Beyond here, on-prem gitlab is being used, so we have to mostly leave things as-is.
-
-	if gitlabURL.Scheme != "https" {
-		return "", fmt.Errorf("https was not used as URL scheme, but is required. Please use https")
-	}
-
-	// The gitlab library wants trailing slashes.
-	if !strings.HasSuffix(gitlabURL.Path, "/") {
-		gitlabURL.Path = gitlabURL.Path + "/"
-	}
-
-	return gitlabURL.String(), nil
-}
-
 // Enumerate reports all GitLab repositories to be scanned to the reporter. If
 // none are configured, it will find all repositories within all projects that
 // the configured user has access to, while respecting the configured ignore
 // rules.
 func (s *Source) Enumerate(ctx context.Context, reporter sources.UnitReporter) error {
 	// Start client.
-	apiClient, err := s.newClient()
+	apiClient, err := s.newClient(ctx)
 	if err != nil {
 		return err
 	}
@@ -1044,7 +1107,7 @@ func (s *Source) Enumerate(ctx context.Context, reporter sources.UnitReporter) e
 	// Get repos within target.
 	repos, errs := normalizeRepos(s.repos)
 	for _, repoErr := range errs {
-		ctx.Logger().Info("error normalizing repo", "error", repoErr)
+		ctx.Logger().Error(repoErr, "error normalizing repo")
 		if err := reporter.UnitErr(ctx, repoErr); err != nil {
 			return err
 		}
@@ -1085,12 +1148,33 @@ func (s *Source) Enumerate(ctx context.Context, reporter sources.UnitReporter) e
 // ChunkUnit downloads and reports chunks for the given GitLab repository unit.
 func (s *Source) ChunkUnit(ctx context.Context, unit sources.SourceUnit, reporter sources.ChunkReporter) error {
 	repoURL, _ := unit.SourceUnitID()
+	// only for this source's own lines: the git calls below get ctx, since git
+	// adds its own repo field with any password stripped
+	repoCtx := context.WithValues(ctx, "repo", repoURL)
+
+	ignoreRepo := buildIgnorer(s.includeRepos, s.ignoreRepos, func(err error, pattern string) {
+		ctx.Logger().Error(err, "could not compile include/exclude repo glob", "glob", pattern)
+	})
+	if ignoreRepo(repoURL) {
+		repoCtx.Logger().V(4).Info("skipping project", "reason", "ignored in config")
+		return nil
+	}
+
+	// Normalize before cloning so the git remote URL (used as the cache key
+	// when attaching metadata to chunks) matches the key used when caching
+	// project details below.
+	normalizedRepoURL, err := giturl.NormalizeGitlabRepo(repoURL)
+	if err != nil {
+		return err
+	}
+
+	repoCtx.Logger().V(2).Info("Scanning repo")
+	start := time.Now()
 
 	var path string
 	var repo *gogit.Repository
-	var err error
 	if s.authMethod == "UNAUTHENTICATED" {
-		path, repo, err = git.CloneRepoUsingUnauthenticated(ctx, repoURL, s.clonePath)
+		path, repo, err = git.CloneRepoUsingUnauthenticated(ctx, normalizedRepoURL, s.clonePath)
 	} else {
 		// If a username is not provided we need to use a default one in order to clone a private repo.
 		// Not setting "placeholder" as s.user on purpose in case any downstream services rely on a "" value for s.user.
@@ -1099,7 +1183,7 @@ func (s *Source) ChunkUnit(ctx context.Context, unit sources.SourceUnit, reporte
 			user = "placeholder"
 		}
 
-		path, repo, err = git.CloneRepoUsingToken(ctx, s.token, repoURL, s.clonePath, user, s.useAuthInUrl)
+		path, repo, err = git.CloneRepoUsingToken(ctx, s.token, normalizedRepoURL, s.clonePath, user, s.useAuthInUrl)
 	}
 	if err != nil {
 		return err
@@ -1109,9 +1193,156 @@ func (s *Source) ChunkUnit(ctx context.Context, unit sources.SourceUnit, reporte
 	// if legacy JSON is enabled, don't remove the directory because we need it for outputting legacy JSON.
 	if !s.printLegacyJSON {
 		if strings.HasPrefix(path, filepath.Join(os.TempDir(), "trufflehog")) || (!s.noCleanup && s.clonePath != "") {
-			defer os.RemoveAll(path)
+			defer func() { _ = os.RemoveAll(path) }()
 		}
 	}
 
-	return s.git.ScanRepo(ctx, repo, path, s.scanOptions, reporter)
+	// ensure project details are cached
+	// this is required to populate metadata during chunking
+	s.ensureProjectInCache(ctx, normalizedRepoURL)
+
+	if err := s.git.ScanRepo(ctx, repo, path, s.scanOptions, reporter); err != nil {
+		return err
+	}
+	repoCtx.Logger().V(2).Info("Finished scanning repo", "duration", time.Since(start))
+	return nil
+}
+
+// ensureProjectInCache ensures that the project for the given repository URL
+// exists in the cache. If not, it fetches the project from the GitLab API
+// and stores it in the cache.
+func (s *Source) ensureProjectInCache(ctx context.Context, repoURL string) {
+	// Check if the project is already cached.
+	if _, ok := s.projectMetadataCache.Get(repoURL); ok {
+		ctx.Logger().V(5).Info("cache hit: found project metadata in the cache", "cache_key", repoURL)
+		return
+	}
+
+	// Fetch the project from GitLab.
+	project, err := s.getGitlabProject(ctx, repoURL)
+	if err != nil {
+		ctx.Logger().Error(err, "failed to fetch GitLab project", "repo", repoURL)
+		return
+	}
+
+	// Cache the project metadata.
+	s.cacheGitlabProjectMetadata(ctx, project)
+}
+
+func (s *Source) getGitlabProject(ctx context.Context, repoUrl string) (*gitlab.Project, error) {
+	apiClient, err := s.newClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("could not create api client: %w", err)
+	}
+	// extract project path from repo URL
+	// https://gitlab.com/testermctestface/testy.git => testermctestface/testy
+	url, err := url.Parse(repoUrl)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse repo URL: %w", err)
+	}
+	repoPath := strings.TrimPrefix(strings.TrimSuffix(url.Path, ".git"), "/")
+
+	proj, _, err := apiClient.Projects.GetProject(repoPath, nil, gitlab.WithContext(ctx))
+	if err != nil {
+		return nil, fmt.Errorf("could not query project metadata: %w", err)
+	}
+	return proj, nil
+}
+
+// cacheGitlabProjectMetadata caches GitLab project metadata keyed by the
+// normalized GitLab repository URL.
+func (s *Source) cacheGitlabProjectMetadata(ctx context.Context, glProject *gitlab.Project) {
+	proj := &projectMetadata{
+		id:   int64(glProject.ID),
+		name: glProject.NameWithNamespace,
+	}
+
+	if glProject.Owner != nil {
+		if email := glProject.Owner.Email; email != "" {
+			proj.owner = email
+		} else {
+			proj.owner = glProject.Owner.Username
+		}
+	}
+
+	repoURL, err := giturl.NormalizeGitlabRepo(glProject.HTTPURLToRepo)
+	if err != nil {
+		ctx.Logger().Error(err, "failed to normalize GitLab Repo", "repo", glProject.HTTPURLToRepo)
+		return
+	}
+
+	ctx.Logger().V(5).Info("cache set: added project metadata in the cache", "cache_key", repoURL)
+	s.projectMetadataCache.Add(repoURL, proj)
+}
+
+func buildIgnorer(include, exclude []string, onCompile func(err error, pattern string)) func(repo string) bool {
+
+	// compile and load globRepoFilter
+	globRepoFilter := newGlobRepoFilter(include, exclude, onCompile)
+
+	f := func(repo string) bool {
+		if !globRepoFilter.includeRepo(repo) || globRepoFilter.ignoreRepo(repo) {
+			return true
+		}
+		return false
+	}
+
+	return f
+}
+
+// normalizeRepos convert the repo urls from https://gitlab.com/org/repo -> https://gitlab.com/org/repo.git
+func normalizeRepos(repos []string) ([]string, []error) {
+	// Optimistically allocate space for all valid repositories.
+	validRepos := make([]string, 0, len(repos))
+	var errs []error
+	for _, prj := range repos {
+		repo, err := giturl.NormalizeGitlabRepo(prj)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("unable to normalize gitlab repo url %q: %w", prj, err))
+			continue
+		}
+
+		validRepos = append(validRepos, repo)
+	}
+	return validRepos, errs
+}
+
+// normalizeGitlabEndpoint ensures that if an endpoint is going to gitlab.com, we use https://gitlab.com/ as the endpoint.
+// If we see the protocol is http, we error, because this shouldn't be used.
+// Otherwise, it ensures we are using https as our protocol, if none was provided.
+func normalizeGitlabEndpoint(gitlabEndpoint string) (string, error) {
+	if gitlabEndpoint == "" {
+		return gitlabCloudBaseURL, nil
+	}
+
+	gitlabURL, err := url.Parse(gitlabEndpoint)
+	if err != nil {
+		return "", err
+	}
+
+	// We probably didn't receive a URL with a scheme, which messed up the parsing.
+	if gitlabURL.Host == "" {
+		gitlabURL, err = url.Parse("https://" + gitlabEndpoint)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	// If the host is gitlab.com, this is the cloud version, which has only one valid endpoint.
+	if gitlabURL.Host == "gitlab.com" {
+		return gitlabCloudBaseURL, nil
+	}
+
+	// Beyond here, on-prem gitlab is being used, so we have to mostly leave things as-is.
+
+	if gitlabURL.Scheme != "https" {
+		return "", fmt.Errorf("https was not used as URL scheme, but is required. Please use https")
+	}
+
+	// The gitlab library wants trailing slashes.
+	if !strings.HasSuffix(gitlabURL.Path, "/") {
+		gitlabURL.Path = gitlabURL.Path + "/"
+	}
+
+	return gitlabURL.String(), nil
 }

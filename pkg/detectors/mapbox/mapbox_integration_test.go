@@ -13,7 +13,7 @@ import (
 	"github.com/trufflesecurity/trufflehog/v3/pkg/detectors"
 
 	"github.com/trufflesecurity/trufflehog/v3/pkg/common"
-	"github.com/trufflesecurity/trufflehog/v3/pkg/pb/detectorspb"
+	"github.com/trufflesecurity/trufflehog/v3/pkg/pb/detector_typepb"
 )
 
 func TestMapBox_FromChunk(t *testing.T) {
@@ -23,9 +23,9 @@ func TestMapBox_FromChunk(t *testing.T) {
 	if err != nil {
 		t.Fatalf("could not get test secrets from GCP: %s", err)
 	}
-	secret := testSecrets.MustGetField("MAPBOX_API_TOKEN")
-	inactiveSecret := testSecrets.MustGetField("MAPBOX_API_INACTIVE")
-	id := testSecrets.MustGetField("MAPBOX_USER")
+	secret := testSecrets.MustGetField(t, "MAPBOX_API_TOKEN")
+	inactiveSecret := testSecrets.MustGetField(t, "MAPBOX_API_INACTIVE")
+	id := testSecrets.MustGetField(t, "MAPBOX_USER")
 
 	type args struct {
 		ctx    context.Context
@@ -49,7 +49,7 @@ func TestMapBox_FromChunk(t *testing.T) {
 			},
 			want: []detectors.Result{
 				{
-					DetectorType: detectorspb.DetectorType_MapBox,
+					DetectorType: detector_typepb.DetectorType_MapBox,
 					Verified:     true,
 				},
 			},
@@ -65,7 +65,7 @@ func TestMapBox_FromChunk(t *testing.T) {
 			},
 			want: []detectors.Result{
 				{
-					DetectorType: detectorspb.DetectorType_MapBox,
+					DetectorType: detector_typepb.DetectorType_MapBox,
 					Verified:     false,
 				},
 			},
